@@ -8,7 +8,9 @@ import logging
 import shutil
 import sys
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ from horoshop_sets import (
     HoroshopSetsError,
     PRICE_BASE_CURRENT,
     PlanItem,
+    STATUS_SCHEDULED,
+    STATUS_SCHEDULE_ERROR,
     SetRow,
     SET_TITLE,
     Settings,
@@ -34,22 +38,31 @@ from horoshop_sets import (
     build_mappings_excel,
     build_set_article,
     build_state_excel,
+    entry_in_horoshop,
     format_discount,
+    format_excel_datetime,
+    format_iso_datetime,
     import_payload,
     import_results,
+    is_future_start,
     load_article_mappings,
     load_settings,
+    local_now,
     normalize,
     parse_article_mappings,
     parse_discount_percent,
     parse_excel_sets,
+    parse_iso_datetime,
     parse_price,
     parse_price_base,
+    parse_schedule_datetime,
     prepare_plan,
     remove_results,
     save_article_mappings,
     split_display_articles,
+    validate_schedule_window,
 )
+from sets_scheduler import SetScheduler
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -230,7 +243,7 @@ def credentials_from_form(form: Any) -> Credentials:
 
 async def upload_bytes(
     request: Request,
-) -> tuple[bytes, Credentials, Decimal | None, str, bool, ArticleMappings]:
+) -> tuple[bytes, Credentials, Decimal | None, str, bool, ArticleMappings, datetime | None, datetime | None]:
     form = await request.form()
     uploaded = form.get("file")
     if uploaded is None or not hasattr(uploaded, "read"):
@@ -246,6 +259,10 @@ async def upload_bytes(
     default_discount = parse_discount_percent(form.get("discount_percent", ""))
     default_price_base = parse_price_base(form.get("price_base", ""), default=PRICE_BASE_CURRENT)
     normalize_articles = parse_flag(form.get("normalize_articles"), True)
+    default_start_at = parse_schedule_datetime(form.get("start_at", ""), is_end=False)
+    default_end_at = parse_schedule_datetime(form.get("end_at", ""), is_end=True)
+    if default_start_at is not None or default_end_at is not None:
+        validate_schedule_window(default_start_at, default_end_at)
     mappings = stored_mappings()
     additional_mappings = await uploaded_mappings(form)
     if additional_mappings is not None:
@@ -257,12 +274,21 @@ async def upload_bytes(
         default_price_base,
         normalize_articles,
         mappings,
+        default_start_at,
+        default_end_at,
     )
 
 
 def serialise_item(item: PlanItem) -> dict[str, Any]:
     discount_str = format_discount(item.discount_percent)
     display_arts = list(item.display_articles)
+    start_dt = parse_iso_datetime(item.scheduled_start_at)
+    if item.action == "upsert" and is_future_start(start_dt):
+        schedule_mode = "scheduled"
+    elif item.scheduled_end_at:
+        schedule_mode = "timed"
+    else:
+        schedule_mode = "permanent"
     return {
         "article": item.article,
         "display_articles": display_arts,
@@ -278,6 +304,10 @@ def serialise_item(item: PlanItem) -> dict[str, Any]:
         "price_base": item.price_base if discount_str else "",
         "base_price_sum": str(item.base_price_sum) if item.base_price_sum is not None else None,
         "currency": item.currency,
+        "scheduled_start_at": item.scheduled_start_at,
+        "scheduled_end_at": item.scheduled_end_at,
+        "price_is_fixed": item.price_is_fixed,
+        "schedule_mode": schedule_mode,
         "status": "ready" if item.ready else "error",
         "message": item.error,
     }
@@ -290,12 +320,16 @@ def create_plan(
     default_price_base: str = PRICE_BASE_CURRENT,
     normalize_articles: bool = True,
     mappings: ArticleMappings | None = None,
+    default_start_at: datetime | None = None,
+    default_end_at: datetime | None = None,
 ) -> tuple[list[PlanItem], HoroshopClient]:
     runtime_settings, _ = get_runtime()
     rows = parse_excel_sets(
         contents,
         default_discount_percent=default_discount_percent,
         default_price_base=default_price_base,
+        default_start_at=default_start_at,
+        default_end_at=default_end_at,
     )
     client = HoroshopClient(runtime_settings, credentials)
     catalog = (
@@ -322,6 +356,8 @@ def preview_excel(
     default_price_base: str = PRICE_BASE_CURRENT,
     normalize_articles: bool = True,
     mappings: ArticleMappings | None = None,
+    default_start_at: datetime | None = None,
+    default_end_at: datetime | None = None,
 ) -> dict[str, Any]:
     plan, _ = create_plan(
         contents,
@@ -330,12 +366,30 @@ def preview_excel(
         default_price_base=default_price_base,
         normalize_articles=normalize_articles,
         mappings=mappings,
+        default_start_at=default_start_at,
+        default_end_at=default_end_at,
+    )
+    now = local_now()
+    scheduled_count = sum(
+        1
+        for item in plan
+        if item.ready and item.action == "upsert" and is_future_start(parse_iso_datetime(item.scheduled_start_at), now)
     )
     return {
         "items": [serialise_item(item) for item in plan],
         "ready": sum(item.ready for item in plan),
+        "scheduled": scheduled_count,
         "errors": sum(not item.ready for item in plan),
     }
+
+
+def _schedule_queued_message(start_at: datetime | str | None, end_at: datetime | str | None) -> str:
+    start_txt = format_excel_datetime(start_at)
+    end_txt = format_excel_datetime(end_at)
+    base = f"Заплановано запуск на {start_txt}." if start_txt else "Заплановано запуск за розкладом."
+    if end_txt:
+        return f"{base} Автовидалення: {end_txt}."
+    return base
 
 
 def import_excel(
@@ -345,6 +399,8 @@ def import_excel(
     default_price_base: str = PRICE_BASE_CURRENT,
     normalize_articles: bool = True,
     mappings: ArticleMappings | None = None,
+    default_start_at: datetime | None = None,
+    default_end_at: datetime | None = None,
 ) -> dict[str, Any]:
     runtime_settings, store = get_runtime()
     plan, client = create_plan(
@@ -354,26 +410,55 @@ def import_excel(
         default_price_base=default_price_base,
         normalize_articles=normalize_articles,
         mappings=mappings,
+        default_start_at=default_start_at,
+        default_end_at=default_end_at,
     )
+    now = local_now()
+    now_iso = format_iso_datetime(now)
     upsert_items = [item for item in plan if item.ready and item.action == "upsert"]
+    immediate_upsert_items = [
+        item for item in upsert_items if not is_future_start(parse_iso_datetime(item.scheduled_start_at), now)
+    ]
+    scheduled_upsert_items = [
+        item for item in upsert_items if is_future_start(parse_iso_datetime(item.scheduled_start_at), now)
+    ]
+    scheduled_articles = {item.article for item in scheduled_upsert_items}
+
     register_items = [item for item in plan if item.ready and item.action == "register"]
     delete_items = [item for item in plan if item.ready and item.action == "delete"]
     results: dict[str, tuple[bool, str]] = {}
 
-    for start in range(0, len(upsert_items), runtime_settings.batch_size):
-        batch = upsert_items[start : start + runtime_settings.batch_size]
+    for start in range(0, len(immediate_upsert_items), runtime_settings.batch_size):
+        batch = immediate_upsert_items[start : start + runtime_settings.batch_size]
         response = client.import_sets(import_payload(batch, runtime_settings))
         results.update(import_results(response))
+
+    for item in scheduled_upsert_items:
+        results[item.article] = (
+            True,
+            _schedule_queued_message(item.scheduled_start_at, item.scheduled_end_at),
+        )
 
     for item in register_items:
         results[item.article] = (True, "Набор принят на учет без изменения в Хорошоп.")
 
-    known_delete_items = [item for item in delete_items if store.contains(item.article)]
+    with state_lock:
+        known_delete_items = [item for item in delete_items if store.contains(item.article)]
+        remote_delete_items = [
+            item for item in known_delete_items if entry_in_horoshop(store.get(item.article))
+        ]
+        local_cancel_items = [
+            item for item in known_delete_items if not entry_in_horoshop(store.get(item.article))
+        ]
+    known_delete_articles = {item.article for item in known_delete_items}
+    local_cancel_articles = {item.article for item in local_cancel_items}
     for item in delete_items:
-        if not store.contains(item.article):
+        if item.article not in known_delete_articles:
             results[item.article] = (False, "Видалення заборонено: набору немає в локальному реєстрі.")
-    for start in range(0, len(known_delete_items), runtime_settings.batch_size):
-        batch = known_delete_items[start : start + runtime_settings.batch_size]
+    for item in local_cancel_items:
+        results[item.article] = (True, "Запланований набір скасовано та видалено з черги.")
+    for start in range(0, len(remote_delete_items), runtime_settings.batch_size):
+        batch = remote_delete_items[start : start + runtime_settings.batch_size]
         results.update(remove_results(client.remove_sets([item.article for item in batch])))
 
     with state_lock:
@@ -386,12 +471,31 @@ def import_excel(
                 (False, "API не повернуло результат для цього набору."),
             )
             if item.action == "delete":
-                store.record_deletion(item.article, "deleted" if success else "delete_error", message)
+                if item.article in local_cancel_articles:
+                    store.record_cancellation(item.article, "deleted", message)
+                else:
+                    store.record_deletion(item.article, "deleted" if success else "delete_error", message)
             elif item.action == "register":
-                store.record(item, status="registered" if success else "error", message=message, source="registry")
+                store.record(
+                    item,
+                    status="registered" if success else "error",
+                    message=message,
+                    source="registry",
+                    in_horoshop=True if success else None,
+                )
+            elif item.article in scheduled_articles:
+                store.record(item, status=STATUS_SCHEDULED, message=message, source="api")
             else:
-                if success or store.contains(item.article):
-                    store.record(item, status="synced" if success else "error", message=message)
+                if success:
+                    store.record(
+                        item,
+                        status="synced",
+                        message=message,
+                        in_horoshop=True,
+                        activated_at=now_iso,
+                    )
+                elif store.contains(item.article):
+                    store.record(item, status="error", message=message)
                 else:
                     store.record_failed_attempt(item, message)
         store.save()
@@ -409,6 +513,7 @@ def import_excel(
             response_item["status"] = (
                 "deleted" if success and item.action == "delete"
                 else "registered" if success and item.action == "register"
+                else STATUS_SCHEDULED if success and item.article in scheduled_articles
                 else "synced" if success else "error"
             )
             response_item["message"] = message
@@ -417,6 +522,7 @@ def import_excel(
     return {
         "items": response_items,
         "imported": sum(results.get(item.article, (False, ""))[0] for item in plan if item.ready),
+        "scheduled": len(scheduled_upsert_items),
         "errors": sum(not item.ready for item in plan)
         + sum(not results.get(item.article, (False, ""))[0] for item in plan if item.ready),
     }
@@ -432,7 +538,43 @@ def credentials_from_json(data: dict[str, Any]) -> Credentials:
     return Credentials(login=login, password=password, token=token)
 
 
-def editor_plan(data: dict[str, Any], credentials: Credentials) -> tuple[list[PlanItem], HoroshopClient]:
+def _resolve_update_schedule(
+    data: dict[str, Any],
+    existing: dict[str, Any],
+    existing_live: bool,
+    now: datetime,
+) -> tuple[bool, bool, datetime | None, datetime | None, str, str]:
+    has_start_key = "scheduled_start_at" in data or "start_at" in data
+    has_end_key = "scheduled_end_at" in data or "end_at" in data
+    raw_start = data.get("scheduled_start_at") if "scheduled_start_at" in data else data.get("start_at")
+    raw_end = data.get("scheduled_end_at") if "scheduled_end_at" in data else data.get("end_at")
+
+    start_dt = parse_schedule_datetime(raw_start, is_end=False) if has_start_key else parse_iso_datetime(existing.get("scheduled_start_at"))
+    end_dt = parse_schedule_datetime(raw_end, is_end=True) if has_end_key else parse_iso_datetime(existing.get("scheduled_end_at"))
+
+    if has_start_key or has_end_key:
+        validate_schedule_window(start_dt, end_dt, now=now)
+
+    if existing_live and has_start_key and is_future_start(start_dt, now):
+        raise HoroshopSetsError(
+            "Набір вже активний у Хорошоп — майбутню дату початку можна змінити лише для запланованого набору."
+        )
+
+    if not existing_live and not is_future_start(start_dt, now) and has_start_key:
+        start_iso = ""
+    else:
+        start_iso = format_iso_datetime(start_dt)
+    end_iso = format_iso_datetime(end_dt)
+    return has_start_key, has_end_key, start_dt, end_dt, start_iso, end_iso
+
+
+def editor_plan(
+    data: dict[str, Any],
+    credentials: Credentials,
+    *,
+    scheduled_start_at: str | None = None,
+    scheduled_end_at: str | None = None,
+) -> tuple[list[PlanItem], HoroshopClient]:
     runtime_settings, store = get_runtime()
     article = normalize(data.get("article"))
     with state_lock:
@@ -477,6 +619,19 @@ def editor_plan(data: dict[str, Any], credentials: Credentials) -> tuple[list[Pl
     else:
         raise ValueError("Вкажіть кінцеву ціну або знижку у відсотках.")
 
+    if scheduled_start_at is None or scheduled_end_at is None:
+        _, _, _, _, resolved_start, resolved_end = _resolve_update_schedule(
+            data,
+            existing,
+            entry_in_horoshop(existing),
+            local_now(),
+        )
+        eff_start = resolved_start if scheduled_start_at is None else scheduled_start_at
+        eff_end = resolved_end if scheduled_end_at is None else scheduled_end_at
+    else:
+        eff_start = scheduled_start_at
+        eff_end = scheduled_end_at
+
     title = SET_TITLE
     enabled = bool(existing.get("enabled", True))
     currency = normalize(existing.get("currency")) or runtime_settings.currency
@@ -498,6 +653,8 @@ def editor_plan(data: dict[str, Any], credentials: Credentials) -> tuple[list[Pl
         discount_percent=discount_percent,
         currency=currency,
         price_base=price_base,
+        scheduled_start_at=eff_start,
+        scheduled_end_at=eff_end,
     )
     active_mappings = stored_mappings() if composition_changed else ArticleMappings.empty()
     items = prepare_plan(
@@ -525,9 +682,103 @@ def editor_plan(data: dict[str, Any], credentials: Credentials) -> tuple[list[Pl
 
 
 def update_tracked_set(data: dict[str, Any]) -> dict[str, Any]:
-    credentials = credentials_from_json(data)
     runtime_settings, store = get_runtime()
-    items, client = editor_plan(data, credentials)
+    article = normalize(data.get("article"))
+    with state_lock:
+        existing = dict(store.get(article) or {})
+    if not existing:
+        raise HoroshopSetsError("Редагувати можна лише набір з локального реєстру.")
+
+    now = local_now()
+    existing_live = entry_in_horoshop(existing)
+    has_start_key, has_end_key, start_dt, _, start_iso, end_iso = _resolve_update_schedule(
+        data, existing, existing_live, now
+    )
+
+    existing_display = tuple(
+        normalize(value) for value in existing.get("display_articles", []) if normalize(value)
+    )
+    if "display_articles" in data and data.get("display_articles") is not None:
+        supplied = data.get("display_articles")
+        parsed_display = (
+            tuple(normalize(value) for value in supplied if normalize(value))
+            if isinstance(supplied, list)
+            else split_display_articles(supplied)
+        )
+        composition_changed = tuple(a.casefold() for a in parsed_display) != tuple(
+            a.casefold() for a in existing_display
+        )
+    else:
+        composition_changed = False
+
+    price_changed = "discounted_price" in data and normalize(data.get("discounted_price")) != normalize(
+        existing.get("discounted_price")
+    )
+    discount_changed = "discount_percent" in data and normalize(data.get("discount_percent")) != normalize(
+        existing.get("discount_percent")
+    )
+    base_changed = "price_base" in data and normalize(data.get("price_base")) != normalize(existing.get("price_base"))
+    launching_pending_now = (not existing_live) and has_start_key and (not is_future_start(start_dt, now))
+
+    # Fast schedule-only path: avoids unnecessary Horoshop catalog export & re-import.
+    if (
+        (has_start_key or has_end_key)
+        and not composition_changed
+        and not price_changed
+        and not discount_changed
+        and not base_changed
+        and not launching_pending_now
+    ):
+        msg = (
+            _schedule_queued_message(start_iso, end_iso)
+            if not existing_live
+            else (
+                f"Автовидалення заплановано на {format_excel_datetime(end_iso)}."
+                if end_iso
+                else "Автовидалення вимкнено (набір зроблено безстроковим)."
+            )
+        )
+        with state_lock:
+            updated_entry = store.update_schedule(article, start_iso, end_iso, message=msg)
+            store.save()
+        arts = updated_entry.get("display_articles") or updated_entry.get("products") or []
+        updated_entry["products_info"] = images_feed.enrich_products(arts)
+        return {
+            "item": updated_entry,
+            "items": [updated_entry],
+            "imported": 1,
+            "scheduled": 1 if not existing_live else 0,
+            "errors": 0,
+            "success": True,
+            "message": msg,
+        }
+
+    credentials = credentials_from_json(data)
+    items, client = editor_plan(
+        data,
+        credentials,
+        scheduled_start_at=start_iso,
+        scheduled_end_at=end_iso,
+    )
+
+    if not existing_live and is_future_start(start_dt, now):
+        sched_msg = _schedule_queued_message(start_iso, end_iso)
+        with state_lock:
+            for item in items:
+                store.record(item, STATUS_SCHEDULED, sched_msg, source="api", in_horoshop=False)
+            store.save()
+        serialised = [{**serialise_item(it), "status": STATUS_SCHEDULED, "message": sched_msg} for it in items]
+        return {
+            "item": serialised[0],
+            "items": serialised,
+            "imported": len(items),
+            "scheduled": len(items),
+            "errors": 0,
+            "success": True,
+            "message": sched_msg,
+        }
+
+    now_iso = format_iso_datetime(now)
     results: dict[str, tuple[bool, str]] = {}
     for start in range(0, len(items), runtime_settings.batch_size):
         batch = items[start : start + runtime_settings.batch_size]
@@ -535,7 +786,13 @@ def update_tracked_set(data: dict[str, Any]) -> dict[str, Any]:
     with state_lock:
         for item in items:
             res = results.get(item.article, (False, "API не повернуло результат для цього набору."))
-            store.record(item, "synced" if res[0] else "error", res[1])
+            store.record(
+                item,
+                "synced" if res[0] else "error",
+                res[1],
+                in_horoshop=True if res[0] else existing_live,
+                activated_at=now_iso if res[0] else None,
+            )
         store.save()
     first = items[0]
     first_res = results.get(first.article, (False, "API не повернуло результат для цього набору."))
@@ -551,6 +808,7 @@ def update_tracked_set(data: dict[str, Any]) -> dict[str, Any]:
             for it in items
         ],
         "imported": sum(results.get(it.article, (False, ""))[0] for it in items),
+        "scheduled": 0,
         "errors": sum(not results.get(it.article, (False, ""))[0] for it in items),
         "success": all_ok,
         "message": (
@@ -567,6 +825,16 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
     raw_article = normalize(data.get("article"))
     display_articles = split_display_articles(data.get("display_articles", ""))
     article = raw_article or build_set_article(display_articles)
+
+    now = local_now()
+    now_iso = format_iso_datetime(now)
+    start_raw = data.get("scheduled_start_at") if "scheduled_start_at" in data else data.get("start_at")
+    end_raw = data.get("scheduled_end_at") if "scheduled_end_at" in data else data.get("end_at")
+    start_dt = parse_schedule_datetime(start_raw, is_end=False)
+    end_dt = parse_schedule_datetime(end_raw, is_end=True)
+    validate_schedule_window(start_dt, end_dt, now=now)
+    start_iso = format_iso_datetime(start_dt)
+    end_iso = format_iso_datetime(end_dt)
 
     raw_price = normalize(data.get("discounted_price"))
     discount_percent = parse_discount_percent(data.get("discount_percent"))
@@ -587,6 +855,8 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
         row_number=1,
         discount_percent=discount_percent,
         price_base=price_base,
+        scheduled_start_at=start_iso,
+        scheduled_end_at=end_iso,
     )
     client = HoroshopClient(runtime_settings, credentials)
     items = prepare_plan(
@@ -603,6 +873,27 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
         if len(items) == 1 and store.contains(items[0].article):
             raise HoroshopSetsError("Цей набір уже є в реєстрі. Скористайтеся редагуванням у таблиці нижче.")
 
+    if is_future_start(start_dt, now):
+        sched_msg = _schedule_queued_message(start_iso, end_iso)
+        with state_lock:
+            for item in items:
+                store.record(item, STATUS_SCHEDULED, sched_msg, source="api", in_horoshop=False)
+            store.save()
+        serialised = [{**serialise_item(it), "status": STATUS_SCHEDULED, "message": sched_msg} for it in items]
+        return {
+            "item": serialised[0],
+            "items": serialised,
+            "imported": len(items),
+            "scheduled": len(items),
+            "errors": 0,
+            "success": True,
+            "message": (
+                sched_msg
+                if len(items) == 1
+                else f"Заплановано варіацій наборів: {len(items)} ({sched_msg})."
+            ),
+        }
+
     results: dict[str, tuple[bool, str]] = {}
     for start in range(0, len(items), runtime_settings.batch_size):
         batch = items[start : start + runtime_settings.batch_size]
@@ -611,8 +902,10 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
     with state_lock:
         for item in items:
             res = results.get(item.article, (False, "API не повернуло результат для цього набору."))
-            if res[0] or store.contains(item.article):
-                store.record(item, "synced" if res[0] else "error", res[1])
+            if res[0]:
+                store.record(item, "synced", res[1], in_horoshop=True, activated_at=now_iso)
+            elif store.contains(item.article):
+                store.record(item, "error", res[1])
             else:
                 store.record_failed_attempt(item, res[1])
         store.save()
@@ -632,6 +925,7 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
             for it in items
         ],
         "imported": imported_count,
+        "scheduled": 0,
         "errors": error_count,
         "success": error_count == 0,
         "message": (
@@ -643,7 +937,6 @@ def create_manual_set(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_tracked_sets(data: dict[str, Any]) -> dict[str, Any]:
-    credentials = credentials_from_json(data)
     raw_articles = data.get("articles")
     if not isinstance(raw_articles, list):
         raise HoroshopSetsError("Передайте список артикулів наборів для видалення.")
@@ -653,25 +946,99 @@ def delete_tracked_sets(data: dict[str, Any]) -> dict[str, Any]:
     runtime_settings, store = get_runtime()
     with state_lock:
         known = [article for article in articles if store.contains(article)]
+        remote_known = [article for article in known if entry_in_horoshop(store.get(article))]
+        local_known = [article for article in known if not entry_in_horoshop(store.get(article))]
     results: dict[str, tuple[bool, str]] = {
         article: (False, "Видалення заборонено: набору немає в локальному реєстрі.")
         for article in articles if article not in known
     }
-    client = HoroshopClient(runtime_settings, credentials)
-    for start in range(0, len(known), runtime_settings.batch_size):
-        response = client.remove_sets(known[start : start + runtime_settings.batch_size])
-        results.update(remove_results(response))
+    for article in local_known:
+        results[article] = (True, "Запланований набір скасовано та видалено з черги.")
+    if remote_known:
+        credentials = credentials_from_json(data)
+        client = HoroshopClient(runtime_settings, credentials)
+        for start in range(0, len(remote_known), runtime_settings.batch_size):
+            response = client.remove_sets(remote_known[start : start + runtime_settings.batch_size])
+            results.update(remove_results(response))
+    local_set = set(local_known)
     with state_lock:
         for article in articles:
             success, message = results.get(article, (False, "API не повернуло результат для цього набору."))
             if store.contains(article):
-                store.record_deletion(article, "deleted" if success else "delete_error", message)
+                if article in local_set:
+                    store.record_cancellation(article, "deleted", message)
+                else:
+                    store.record_deletion(article, "deleted" if success else "delete_error", message)
         store.save()
     return {
         "items": [
             {"article": article, "success": results.get(article, (False, ""))[0], "message": results.get(article, (False, ""))[1]}
             for article in articles
         ]
+    }
+
+
+def update_sets_schedule(data: dict[str, Any]) -> dict[str, Any]:
+    raw_articles = data.get("articles")
+    if not isinstance(raw_articles, list):
+        raise HoroshopSetsError("Передайте список артикулів наборів.")
+    articles = list(dict.fromkeys(normalize(a) for a in raw_articles if normalize(a)))
+    if not articles:
+        raise HoroshopSetsError("Виберіть хоча б один набір.")
+
+    has_start_key = "scheduled_start_at" in data or "start_at" in data
+    has_end_key = "scheduled_end_at" in data or "end_at" in data
+    if not has_start_key and not has_end_key:
+        raise HoroshopSetsError("Вкажіть дату початку або завершення акції.")
+
+    raw_start = data.get("scheduled_start_at") if "scheduled_start_at" in data else data.get("start_at")
+    raw_end = data.get("scheduled_end_at") if "scheduled_end_at" in data else data.get("end_at")
+    parsed_start = parse_schedule_datetime(raw_start, is_end=False) if has_start_key else None
+    parsed_end = parse_schedule_datetime(raw_end, is_end=True) if has_end_key else None
+    now = local_now()
+
+    _, store = get_runtime()
+    with state_lock:
+        planned_updates: list[tuple[str, str, str, str]] = []
+        for article in articles:
+            entry = store.get(article)
+            if entry is None:
+                raise HoroshopSetsError(f"Набір '{article}' не знайдено в локальному реєстрі.")
+            live = entry_in_horoshop(entry)
+            eff_start = parsed_start if has_start_key else parse_iso_datetime(entry.get("scheduled_start_at"))
+            eff_end = parsed_end if has_end_key else parse_iso_datetime(entry.get("scheduled_end_at"))
+            validate_schedule_window(eff_start, eff_end, now=now)
+            if live and has_start_key and is_future_start(eff_start, now):
+                raise HoroshopSetsError(
+                    f"Набір '{article}' вже активний у Хорошоп — не можна призначити майбутній старт."
+                )
+            start_iso = format_iso_datetime(eff_start) if not (not live and has_start_key and not is_future_start(eff_start, now)) else ""
+            end_iso = format_iso_datetime(eff_end)
+            if not live:
+                msg = (
+                    _schedule_queued_message(start_iso, end_iso)
+                    if is_future_start(eff_start, now)
+                    else "Заплановано негайний запуск на найближчий цикл планувальника."
+                )
+            else:
+                msg = (
+                    f"Автовидалення оновлено: {format_excel_datetime(end_iso)}."
+                    if end_iso
+                    else "Автовидалення знято (набір безстроковий)."
+                )
+            planned_updates.append((article, start_iso, end_iso, msg))
+
+        updated_items = [
+            store.update_schedule(article, start_iso, end_iso, message=msg)
+            for article, start_iso, end_iso, msg in planned_updates
+        ]
+        store.save()
+
+    return {
+        "updated": len(updated_items),
+        "items": updated_items,
+        "success": True,
+        "message": f"Розклад оновлено для наборів: {len(updated_items)}.",
     }
 
 
@@ -683,7 +1050,21 @@ def login_html() -> str:
     return (PROJECT_DIR / "login.html").read_text(encoding="utf-8")
 
 
-app = FastAPI(title="Набори Хорошоп")
+scheduler = SetScheduler(get_runtime, state_lock, stored_mappings)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    runtime_settings, _ = get_runtime()
+    if runtime_settings.scheduler_enabled:
+        scheduler.start()
+    try:
+        yield
+    finally:
+        scheduler.stop()
+
+
+app = FastAPI(title="Набори Хорошоп", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -821,7 +1202,7 @@ def download_template() -> Response:
         content=build_excel_template(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": 'attachment; filename="horoshop_sets_template_v2.xlsx"',
+            "Content-Disposition": 'attachment; filename="horoshop_sets_template_v3.xlsx"',
             "Cache-Control": "no-store",
         },
     )
@@ -832,6 +1213,7 @@ def get_state() -> dict[str, Any]:
     _, store = get_runtime()
     with state_lock:
         snapshot = store.snapshot()
+        history = store.recent_history(50)
     enriched = []
     for item in snapshot:
         row = dict(item)
@@ -842,6 +1224,9 @@ def get_state() -> dict[str, Any]:
         "sets": enriched,
         "count": len(enriched),
         "images_loaded": images_feed.is_loaded(),
+        "server_now": format_iso_datetime(local_now()),
+        "scheduler": scheduler.status_dict(),
+        "history": history,
     }
 
 
@@ -899,6 +1284,42 @@ async def delete_sets(request: Request) -> dict[str, Any]:
         return await asyncio.to_thread(delete_tracked_sets, data)
     except (HoroshopSetsError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/sets/schedule")
+async def batch_update_schedule(request: Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HoroshopSetsError("Дані розкладу мають бути об'єктом JSON.")
+        return await asyncio.to_thread(update_sets_schedule, data)
+    except (HoroshopSetsError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/sets/activate-now")
+async def activate_sets_now(request: Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HoroshopSetsError("Дані запуску мають бути об'єктом JSON.")
+        raw_articles = data.get("articles")
+        if not isinstance(raw_articles, list):
+            raise HoroshopSetsError("Передайте список артикулів для запуску.")
+        credentials = credentials_from_json(data)
+        return await asyncio.to_thread(scheduler.activate_articles_now, raw_articles, credentials)
+    except (HoroshopSetsError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/scheduler/run")
+async def run_scheduler_now() -> dict[str, Any]:
+    result = await asyncio.to_thread(scheduler.run_once, True)
+    return {
+        **result,
+        "scheduler": scheduler.status_dict(),
+        "server_now": format_iso_datetime(local_now()),
+    }
 
 
 @app.get("/api/mappings/info")
@@ -969,6 +1390,8 @@ async def preview(request: Request) -> dict[str, Any]:
             default_price_base,
             normalize_articles,
             mappings,
+            default_start_at,
+            default_end_at,
         ) = await upload_bytes(request)
         return await asyncio.to_thread(
             preview_excel,
@@ -978,6 +1401,8 @@ async def preview(request: Request) -> dict[str, Any]:
             default_price_base,
             normalize_articles,
             mappings,
+            default_start_at,
+            default_end_at,
         )
     except (HoroshopSetsError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -993,6 +1418,8 @@ async def import_sets(request: Request) -> dict[str, Any]:
             default_price_base,
             normalize_articles,
             mappings,
+            default_start_at,
+            default_end_at,
         ) = await upload_bytes(request)
         return await asyncio.to_thread(
             import_excel,
@@ -1002,6 +1429,8 @@ async def import_sets(request: Request) -> dict[str, Any]:
             default_price_base,
             normalize_articles,
             mappings,
+            default_start_at,
+            default_end_at,
         )
     except (HoroshopSetsError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error

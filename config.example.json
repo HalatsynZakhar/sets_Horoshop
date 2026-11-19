@@ -9,9 +9,13 @@
     "login": "z.halatsyn@atuatoys.kiev.ua",
     "password": "your-horoshop-password",
     "currency": "UAH",
-    "title": "Вместе дешевле",
+    "title": "Разом дешевше",
     "batch_size": 50,
     "request_timeout_seconds": 60
+  },
+  "scheduler": {
+    "enabled": true,
+    "poll_seconds": 15
   },
   "images_xml_url": "http://176.104.6.149:8080/xml/images_export.xml",
   "auth": {

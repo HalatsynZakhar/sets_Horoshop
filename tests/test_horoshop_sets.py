@@ -52,9 +52,13 @@ class HoroshopSetsTests(unittest.TestCase):
                 "Кінцева ціна",
                 "Знижка %",
                 "База розрахунку (Ціна / РРЦ)",
+                "Початок акції (ДД.ММ.РРРР ГГ:ХХ)",
+                "Завершення акції (ДД.ММ.РРРР ГГ:ХХ)",
             ],
         )
         self.assertEqual(workbook.active["A2"].number_format, "@")
+        self.assertEqual(workbook.active["F2"].number_format, "@")
+        self.assertEqual(workbook.active["G2"].number_format, "@")
         self.assertEqual(workbook.active.title, "Набори")
         self.assertEqual(workbook["Інструкція"]["A1"].value, "Шаблон для створення та оновлення наборів")
         self.assertIn("Артикул набору необов'язковий", workbook["Інструкція"]["A4"].value)

@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from itertools import chain, product as cartesian_product
 from pathlib import Path
@@ -22,6 +22,9 @@ DEFAULT_EXPORT_LIMIT = 500
 SET_TITLE = "Разом дешевше"
 PRICE_BASE_CURRENT = "current"
 PRICE_BASE_RRC = "rrc"
+STATUS_SCHEDULED = "scheduled"
+STATUS_SCHEDULE_ERROR = "schedule_error"
+DEFAULT_SCHEDULER_POLL_SECONDS = 15
 PUBLIC_LOG_PATH_JSON_PATTERN = re.compile(r'("public_log_path"\s*:\s*")(?P<value>[^"]*)(")')
 MAPPING_HEADER_MARKERS = (
     "артикул",
@@ -59,6 +62,8 @@ class Settings:
     auth_enabled: bool = True
     auth_login: str = "admin"
     auth_password: str = "Bublik44"
+    scheduler_enabled: bool = True
+    scheduler_poll_seconds: int = DEFAULT_SCHEDULER_POLL_SECONDS
 
     @property
     def public_log_file(self) -> Path:
@@ -85,6 +90,8 @@ class SetRow:
     discount_percent: Decimal | int | None = None
     currency: str = ""
     price_base: str = PRICE_BASE_CURRENT
+    scheduled_start_at: str = ""
+    scheduled_end_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,11 @@ class PlanItem:
     currency: str = ""
     price_base: str = PRICE_BASE_CURRENT
     base_price_sum: Decimal | None = None
+    scheduled_start_at: str = ""
+    scheduled_end_at: str = ""
+    price_is_fixed: bool = False
+    normalize_articles: bool = True
+    source_display_articles: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
@@ -119,6 +131,125 @@ class PlanItem:
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def format_iso_datetime(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    return value.astimezone().isoformat(timespec="seconds")
+
+
+def parse_iso_datetime(value: Any) -> datetime | None:
+    text = normalize(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.astimezone()
+
+
+def format_excel_datetime(value: str | datetime | None) -> str:
+    if value is None or value == "":
+        return ""
+    dt = value.astimezone() if isinstance(value, datetime) else parse_iso_datetime(value)
+    if dt is None:
+        return normalize(value)
+    return dt.strftime("%d.%m.%Y %H:%M")
+
+
+def is_future_start(start_at: datetime | None, now: datetime | None = None) -> bool:
+    return start_at is not None and start_at > (now or local_now())
+
+
+def entry_in_horoshop(entry: dict[str, Any] | None) -> bool:
+    if not entry:
+        return False
+    if "in_horoshop" in entry:
+        return bool(entry["in_horoshop"])
+    return entry.get("status") not in {STATUS_SCHEDULED, STATUS_SCHEDULE_ERROR}
+
+
+def parse_schedule_datetime(
+    value: Any,
+    *,
+    is_end: bool = False,
+    cell_number_format: str = "",
+) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("некоректне значення дати/часу.")
+    if type(value) is date:
+        base = (
+            datetime(value.year, value.month, value.day, 23, 59, 59)
+            if is_end
+            else datetime(value.year, value.month, value.day, 0, 0, 0)
+        )
+        return base.astimezone()
+    if isinstance(value, datetime):
+        if is_end and (value.hour, value.minute, value.second, value.microsecond) == (0, 0, 0, 0) and cell_number_format:
+            cleaned_fmt = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", cell_number_format.lower())
+            if ("d" in cleaned_fmt or "y" in cleaned_fmt) and "h" not in cleaned_fmt and ":" not in cleaned_fmt:
+                value = value.replace(hour=23, minute=59, second=59)
+        return value.astimezone()
+
+    text = " ".join(normalize(value).split())
+    if not text:
+        return None
+
+    for date_fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%d.%m.%y"):
+        try:
+            parsed_date = datetime.strptime(text, date_fmt)
+            if is_end:
+                parsed_date = parsed_date.replace(hour=23, minute=59, second=59)
+            return parsed_date.astimezone()
+        except ValueError:
+            continue
+
+    if any(sep in text for sep in ("T", "t", " ", ":")):
+        try:
+            return datetime.fromisoformat(text).astimezone()
+        except ValueError:
+            pass
+
+    for dt_fmt in (
+        "%d.%m.%Y %H:%M",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%y %H:%M",
+        "%d.%m.%y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%Y.%m.%d %H:%M",
+        "%Y.%m.%d %H:%M:%S",
+    ):
+        try:
+            return datetime.strptime(text, dt_fmt).astimezone()
+        except ValueError:
+            continue
+
+    raise ValueError(
+        f"некоректний формат дати/часу «{text}». Використовуйте ДД.ММ.РРРР ГГ:ХХ (наприклад, 25.11.2026 09:00)."
+    )
+
+
+def validate_schedule_window(
+    start_at: datetime | None,
+    end_at: datetime | None,
+    *,
+    now: datetime | None = None,
+    allow_past_end: bool = False,
+) -> tuple[datetime | None, datetime | None]:
+    if start_at is not None and end_at is not None and end_at <= start_at:
+        raise ValueError("дата завершення акції має бути пізнішою за дату початку.")
+    if not allow_past_end and end_at is not None and end_at <= (now or local_now()):
+        raise ValueError("дата завершення акції не може бути в минулому.")
+    return start_at, end_at
 
 
 def normalize(value: Any) -> str:
@@ -230,8 +361,14 @@ def load_settings(config_file: Path) -> Settings:
     server = raw.get("server") or {}
     logging_config = raw.get("logging") or {}
     auth_config = raw.get("auth") or {}
-    if not isinstance(horoshop, dict) or not isinstance(server, dict) or not isinstance(logging_config, dict):
-        raise ValueError("Sections horoshop, server and logging must contain objects.")
+    scheduler_config = raw.get("scheduler") or {}
+    if (
+        not isinstance(horoshop, dict)
+        or not isinstance(server, dict)
+        or not isinstance(logging_config, dict)
+        or not isinstance(scheduler_config, dict)
+    ):
+        raise ValueError("Sections horoshop, server, logging and scheduler must contain objects.")
 
     domain = normalize(horoshop.get("domain"))
     if not domain:
@@ -268,6 +405,11 @@ def load_settings(config_file: Path) -> Settings:
     if (not auth_password or auth_password == "Bublik44") and normalize(raw.get("admin_password")):
         auth_password = normalize(raw.get("admin_password"))
 
+    scheduler_enabled = bool(scheduler_config.get("enabled", True))
+    scheduler_poll_seconds = max(
+        5, min(3600, int(scheduler_config.get("poll_seconds", DEFAULT_SCHEDULER_POLL_SECONDS)))
+    )
+
     return Settings(
         domain=domain.rstrip("/"),
         host=normalize(server.get("host", "0.0.0.0")) or "0.0.0.0",
@@ -286,6 +428,8 @@ def load_settings(config_file: Path) -> Settings:
         auth_enabled=auth_enabled,
         auth_login=auth_login,
         auth_password=auth_password,
+        scheduler_enabled=scheduler_enabled,
+        scheduler_poll_seconds=scheduler_poll_seconds,
     )
 
 
@@ -464,15 +608,39 @@ def parse_optional_int(value: Any, label: str, minimum: int, maximum: int | None
     return parsed
 
 
-def _detect_excel_columns(header_row: list[Any] | tuple[Any, ...]) -> tuple[int | None, int, int]:
+def _detect_excel_columns(
+    header_row: list[Any] | tuple[Any, ...],
+) -> tuple[int | None, int, int, int | None, int | None]:
     action_idx: int | None = None
     discount_idx: int | None = None
     price_base_idx: int | None = None
+    start_idx: int | None = None
+    end_idx: int | None = None
     for idx in range(3, len(header_row)):
         header = normalize(header_row[idx]).casefold()
         if not header:
             continue
-        if any(word in header for word in ("видалити", "удалить", "дія", "действие", "action", "delete")):
+        if any(
+            word in header
+            for word in (
+                "завершен",
+                "окончан",
+                "кінець",
+                "конец",
+                "автовидален",
+                "автоудален",
+                "дата видален",
+                "дата удален",
+                "end",
+                "expir",
+                "фініш",
+                "финиш",
+            )
+        ):
+            end_idx = idx
+        elif any(word in header for word in ("початок", "початку", "начал", "старт", "start", "активац")):
+            start_idx = idx
+        elif any(word in header for word in ("видалити", "удалить", "дія", "действие", "action", "delete")):
             action_idx = idx
         elif any(word in header for word in ("знижка", "скидка", "discount")):
             discount_idx = idx
@@ -480,16 +648,20 @@ def _detect_excel_columns(header_row: list[Any] | tuple[Any, ...]) -> tuple[int 
             price_base_idx = idx
 
     if action_idx == 3:
-        return (
-            3,
-            discount_idx if discount_idx is not None else 4,
-            price_base_idx if price_base_idx is not None else 5,
-        )
-    return (
-        action_idx,
-        discount_idx if discount_idx is not None else 3,
-        price_base_idx if price_base_idx is not None else 4,
-    )
+        resolved_discount = discount_idx if discount_idx is not None else 4
+        resolved_base = price_base_idx if price_base_idx is not None else 5
+        default_start, default_end = 6, 7
+    else:
+        resolved_discount = discount_idx if discount_idx is not None else 3
+        resolved_base = price_base_idx if price_base_idx is not None else 4
+        default_start, default_end = 5, 6
+
+    claimed = {x for x in (action_idx, resolved_discount, resolved_base) if x is not None}
+    resolved_start = start_idx if start_idx is not None else (default_start if default_start not in claimed else None)
+    if resolved_start is not None:
+        claimed.add(resolved_start)
+    resolved_end = end_idx if end_idx is not None else (default_end if default_end not in claimed else None)
+    return (action_idx, resolved_discount, resolved_base, resolved_start, resolved_end)
 
 
 def _cell_value(cell: Any, is_discount: bool = False) -> Any:
@@ -551,6 +723,9 @@ def parse_excel_sets(
     data: bytes,
     default_discount_percent: Decimal | None = None,
     default_price_base: str = PRICE_BASE_CURRENT,
+    default_start_at: datetime | None = None,
+    default_end_at: datetime | None = None,
+    now: datetime | None = None,
 ) -> list[SetRow]:
     try:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -564,16 +739,18 @@ def parse_excel_sets(
         seen_articles: set[str] = set()
         action_idx: int | None = None
         discount_idx, price_base_idx = 3, 4
+        start_idx: int | None = 5
+        end_idx: int | None = 6
         normalized_default_base = parse_price_base(default_price_base, default=PRICE_BASE_CURRENT)
         for row_number, cell_row in enumerate(worksheet.iter_rows(values_only=False), start=1):
             if not cell_row:
                 continue
             row = tuple(_cell_value(cell) for cell in cell_row)
-            if all(normalize(value) == "" for value in row[:9]):
+            if all(normalize(value) == "" for value in row[:12]):
                 continue
             article = normalize(row[0] if len(row) > 0 else "")
             if _is_header_row(row, row_number):
-                action_idx, discount_idx, price_base_idx = _detect_excel_columns(row)
+                action_idx, discount_idx, price_base_idx, start_idx, end_idx = _detect_excel_columns(row)
                 continue
             try:
                 if action_idx is not None:
@@ -633,6 +810,22 @@ def parse_excel_sets(
                     )
                     price_base = parse_price_base(raw_price_base, default=normalized_default_base)
 
+                start_cell = cell_row[start_idx] if start_idx is not None and start_idx < len(cell_row) else None
+                end_cell = cell_row[end_idx] if end_idx is not None and end_idx < len(cell_row) else None
+                row_start = parse_schedule_datetime(
+                    _cell_value(start_cell),
+                    is_end=False,
+                    cell_number_format=str(getattr(start_cell, "number_format", "") or ""),
+                )
+                row_end = parse_schedule_datetime(
+                    _cell_value(end_cell),
+                    is_end=True,
+                    cell_number_format=str(getattr(end_cell, "number_format", "") or ""),
+                )
+                effective_start = row_start if row_start is not None else default_start_at
+                effective_end = row_end if row_end is not None else default_end_at
+                validate_schedule_window(effective_start, effective_end, now=now)
+
                 title = ""
                 enabled = True
                 sort_order = None
@@ -652,6 +845,8 @@ def parse_excel_sets(
                     discount_percent=discount_percent,
                     currency=currency,
                     price_base=price_base,
+                    scheduled_start_at=format_iso_datetime(effective_start),
+                    scheduled_end_at=format_iso_datetime(effective_end),
                 )
             )
         if not rows:
@@ -672,15 +867,19 @@ def build_excel_template() -> bytes:
             "Кінцева ціна",
             "Знижка %",
             "База розрахунку (Ціна / РРЦ)",
+            "Початок акції (ДД.ММ.РРРР ГГ:ХХ)",
+            "Завершення акції (ДД.ММ.РРРР ГГ:ХХ)",
         ]
     )
     worksheet.freeze_panes = "A2"
-    worksheet.auto_filter.ref = "A1:E1"
+    worksheet.auto_filter.ref = "A1:G1"
     worksheet.column_dimensions["A"].width = 28
     worksheet.column_dimensions["B"].width = 58
     worksheet.column_dimensions["C"].width = 18
     worksheet.column_dimensions["D"].width = 14
     worksheet.column_dimensions["E"].width = 28
+    worksheet.column_dimensions["F"].width = 30
+    worksheet.column_dimensions["G"].width = 32
 
     header_fill = PatternFill("solid", fgColor="166534")
     for cell in worksheet[1]:
@@ -693,6 +892,8 @@ def build_excel_template() -> bytes:
         worksheet.cell(row=row, column=3).number_format = "0.00"
         worksheet.cell(row=row, column=4).number_format = "0.##"
         worksheet.cell(row=row, column=5).number_format = "@"
+        worksheet.cell(row=row, column=6).number_format = "@"
+        worksheet.cell(row=row, column=7).number_format = "@"
 
     guide = workbook.create_sheet("Інструкція")
     guide.column_dimensions["A"].width = 105
@@ -707,6 +908,8 @@ def build_excel_template() -> bytes:
         "Кінцева ціна: ціна набору після знижки. Якщо залишити поле порожнім, ціна буде розрахована автоматично за вказаною знижкою % (із заокругленням до цілих).",
         "Знижка %: додаткова знижка у відсотках (наприклад, 10), яка застосовується, якщо «Кінцева ціна» не заповнена.",
         "База розрахунку (Ціна / РРЦ): вкажіть «Ціна» (сума актуальних цін товарів) або «РРЦ» (сума старих цін / РРЦ товарів). При розрахунку від РРЦ у кожного товару в наборі обов'язково має бути заповнена стара ціна.",
+        "Початок акції (необов'язково): дата та час автостворення набору, наприклад 25.11.2026 09:00. Якщо порожньо або дата вже настала — набір створюється одразу. Якщо вказати лише дату (без часу) — запуск о 00:00.",
+        "Завершення акції (необов'язково): дата та час автоматичного видалення набору з Хорошоп, наприклад 30.11.2026 23:59. Якщо вказати лише дату — видалення відбудеться о 23:59:59. Порожнє поле — безстроковий набір.",
         "Для масового видалення вивантажте реєстр: у ньому є окрема колонка «Видалити (Так)».",
     ]
     for row, instruction in enumerate(instructions, start=3):
@@ -1117,6 +1320,11 @@ def prepare_plan(
                     discount_percent=row.discount_percent,
                     currency=row.currency,
                     price_base=row.price_base,
+                    scheduled_start_at=row.scheduled_start_at,
+                    scheduled_end_at=row.scheduled_end_at,
+                    price_is_fixed=(row.discounted_price is not None),
+                    normalize_articles=normalize_articles,
+                    source_display_articles=row.display_articles,
                 )
             )
             continue
@@ -1149,6 +1357,11 @@ def prepare_plan(
                     discount_percent=row.discount_percent,
                     currency=row.currency,
                     price_base=row.price_base or PRICE_BASE_CURRENT,
+                    scheduled_start_at=row.scheduled_start_at,
+                    scheduled_end_at=row.scheduled_end_at,
+                    price_is_fixed=(row.discounted_price is not None),
+                    normalize_articles=normalize_articles,
+                    source_display_articles=row.display_articles,
                 )
             )
             continue
@@ -1173,6 +1386,11 @@ def prepare_plan(
                     discount_percent=row.discount_percent,
                     currency=row.currency,
                     price_base=row.price_base or PRICE_BASE_CURRENT,
+                    scheduled_start_at=row.scheduled_start_at,
+                    scheduled_end_at=row.scheduled_end_at,
+                    price_is_fixed=(row.discounted_price is not None),
+                    normalize_articles=normalize_articles,
+                    source_display_articles=row.display_articles,
                 )
             )
             continue
@@ -1235,6 +1453,11 @@ def prepare_plan(
                     currency=row.currency,
                     price_base=price_base,
                     base_price_sum=base_price_sum if not combo_error else None,
+                    scheduled_start_at=row.scheduled_start_at,
+                    scheduled_end_at=row.scheduled_end_at,
+                    price_is_fixed=(row.discounted_price is not None),
+                    normalize_articles=normalize_articles,
+                    source_display_articles=row.display_articles,
                 )
             )
     return plan
@@ -1377,6 +1600,19 @@ def remove_results(response: dict[str, Any]) -> dict[str, tuple[bool, str]]:
     return results
 
 
+def _export_status_label(status: Any) -> str:
+    labels = {
+        "scheduled": "заплановано",
+        "schedule_error": "помилка запуску",
+        "synced": "активний",
+        "registered": "на обліку",
+        "error": "помилка",
+        "delete_error": "помилка видалення",
+    }
+    key = normalize(status)
+    return labels.get(key, key or "активний")
+
+
 def build_state_excel(entries: list[dict[str, Any]]) -> bytes:
     workbook = Workbook()
     worksheet = workbook.active
@@ -1388,11 +1624,24 @@ def build_state_excel(entries: list[dict[str, Any]]) -> bytes:
         "Видалити (Так)",
         "Знижка %",
         "База розрахунку (Ціна / РРЦ)",
+        "Початок акції",
+        "Завершення акції",
+        "Статус",
     ]
     worksheet.append(headers)
     worksheet.freeze_panes = "A2"
-    worksheet.auto_filter.ref = "A1:F1"
-    for column, width in {"A": 28, "B": 52, "C": 16, "D": 14, "E": 14, "F": 28}.items():
+    worksheet.auto_filter.ref = "A1:I1"
+    for column, width in {
+        "A": 28,
+        "B": 52,
+        "C": 16,
+        "D": 14,
+        "E": 14,
+        "F": 28,
+        "G": 20,
+        "H": 20,
+        "I": 18,
+    }.items():
         worksheet.column_dimensions[column].width = width
     header_fill = PatternFill("solid", fgColor="166534")
     for cell in worksheet[1]:
@@ -1409,6 +1658,9 @@ def build_state_excel(entries: list[dict[str, Any]]) -> bytes:
             "",
             discount_val,
             base_val,
+            format_excel_datetime(entry.get("scheduled_start_at")),
+            format_excel_datetime(entry.get("scheduled_end_at")),
+            _export_status_label(entry.get("status")),
         ])
     for row in range(2, worksheet.max_row + 1):
         worksheet.cell(row=row, column=1).number_format = "@"
@@ -1417,6 +1669,9 @@ def build_state_excel(entries: list[dict[str, Any]]) -> bytes:
         worksheet.cell(row=row, column=4).number_format = "@"
         worksheet.cell(row=row, column=5).number_format = "0.##"
         worksheet.cell(row=row, column=6).number_format = "@"
+        worksheet.cell(row=row, column=7).number_format = "@"
+        worksheet.cell(row=row, column=8).number_format = "@"
+        worksheet.cell(row=row, column=9).number_format = "@"
     output = io.BytesIO()
     workbook.save(output)
     workbook.close()
@@ -1495,10 +1750,36 @@ class StateStore:
         self.history.append(event)
         self.history = self.history[-1000:]
 
-    def record(self, item: PlanItem, status: str, message: str, source: str = "api") -> None:
+    def record(
+        self,
+        item: PlanItem,
+        status: str,
+        message: str,
+        source: str = "api",
+        *,
+        in_horoshop: bool | None = None,
+        preserve_schedule: bool = False,
+        activated_at: str | None = None,
+    ) -> None:
         existing = self.get(item.article) or {}
         now = utc_now()
         discount_str = format_discount(item.discount_percent)
+        if preserve_schedule:
+            scheduled_start_at = normalize(existing.get("scheduled_start_at"))
+            scheduled_end_at = normalize(existing.get("scheduled_end_at"))
+        else:
+            scheduled_start_at = item.scheduled_start_at
+            scheduled_end_at = item.scheduled_end_at
+
+        if in_horoshop is not None:
+            resolved_in_horoshop = bool(in_horoshop)
+        elif status in {"synced", "registered", "delete_error"}:
+            resolved_in_horoshop = True
+        elif status in {STATUS_SCHEDULED, STATUS_SCHEDULE_ERROR}:
+            resolved_in_horoshop = bool(existing.get("in_horoshop", False))
+        else:
+            resolved_in_horoshop = entry_in_horoshop(existing)
+
         entry = {
             "article": item.article,
             "display_articles": list(item.display_articles),
@@ -1514,6 +1795,20 @@ class StateStore:
             "status": status,
             "message": message,
             "source": source,
+            "in_horoshop": resolved_in_horoshop,
+            "scheduled_start_at": scheduled_start_at,
+            "scheduled_end_at": scheduled_end_at,
+            "price_is_fixed": bool(item.price_is_fixed),
+            "normalize_articles": bool(item.normalize_articles),
+            "source_display_articles": list(
+                item.source_display_articles or existing.get("source_display_articles", [])
+            ),
+            "activated_at": (
+                activated_at if activated_at is not None else normalize(existing.get("activated_at"))
+            ),
+            "schedule_attempts": 0,
+            "schedule_next_retry_at": "",
+            "schedule_last_error": "",
             "created_at": existing.get("created_at", now),
             "updated_at": now,
         }
@@ -1523,15 +1818,89 @@ class StateStore:
     def record_failed_attempt(self, item: PlanItem, message: str) -> None:
         self._append_history(item.action, item.article, "error", message)
 
-    def record_deletion(self, article: str, status: str, message: str) -> None:
-        existing = self.sets.get(article)
-        self._append_history("delete", article, status, message, existing)
+    def record_deletion(self, article: str, status: str, message: str, *, action: str = "delete") -> None:
+        key = normalize(article)
+        existing = self.sets.get(key)
+        self._append_history(action, key, status, message, existing)
         if status == "deleted":
-            self.sets.pop(article, None)
+            self.sets.pop(key, None)
         elif existing is not None:
             existing["status"] = status
             existing["message"] = message
             existing["updated_at"] = utc_now()
+
+    def record_cancellation(
+        self,
+        article: str,
+        status: str,
+        message: str,
+        *,
+        action: str = "cancel_schedule",
+    ) -> None:
+        key = normalize(article)
+        existing = self.sets.pop(key, None)
+        self._append_history(action, key, status, message, existing)
+
+    def update_schedule(
+        self,
+        article: str,
+        scheduled_start_at: str,
+        scheduled_end_at: str,
+        message: str = "",
+    ) -> dict[str, Any]:
+        key = normalize(article)
+        entry = self.sets.get(key)
+        if entry is None:
+            raise HoroshopSetsError(f"Набір '{article}' не знайдено в локальному реєстрі.")
+        entry["scheduled_start_at"] = scheduled_start_at
+        entry["scheduled_end_at"] = scheduled_end_at
+        entry["schedule_attempts"] = 0
+        entry["schedule_next_retry_at"] = ""
+        entry["schedule_last_error"] = ""
+        if message:
+            entry["message"] = message
+        if entry.get("status") == STATUS_SCHEDULE_ERROR and not entry_in_horoshop(entry):
+            entry["status"] = STATUS_SCHEDULED
+        entry["updated_at"] = utc_now()
+        self._append_history(
+            "schedule_update",
+            key,
+            str(entry.get("status", "")),
+            message or "Розклад оновлено.",
+            dict(entry),
+        )
+        return dict(entry)
+
+    def record_schedule_retry(
+        self,
+        article: str,
+        status: str,
+        error_message: str,
+        next_retry_at: str,
+    ) -> None:
+        key = normalize(article)
+        entry = self.sets.get(key)
+        if entry is None:
+            return
+        entry["schedule_attempts"] = int(entry.get("schedule_attempts") or 0) + 1
+        entry["status"] = status
+        entry["message"] = error_message
+        entry["schedule_last_error"] = error_message
+        entry["schedule_next_retry_at"] = next_retry_at
+        entry["updated_at"] = utc_now()
+        self._append_history("schedule_retry", key, status, error_message)
+
+    def recent_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        return [
+            {
+                "action": event.get("action", ""),
+                "article": event.get("article", ""),
+                "status": event.get("status", ""),
+                "message": event.get("message", ""),
+                "at": event.get("at", ""),
+            }
+            for event in reversed(self.history[-limit:])
+        ]
 
     def snapshot(self) -> list[dict[str, Any]]:
         return sorted(
