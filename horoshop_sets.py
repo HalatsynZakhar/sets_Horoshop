@@ -1217,6 +1217,7 @@ def build_mappings_excel(mappings: ArticleMappings) -> bytes:
 
 class CatalogIndex:
     def __init__(self, products: list[CatalogProduct]):
+        products = [product for product in products if not product.article.strip().upper().endswith("-BOX-DMG")]
         self.products = products
         self.product_articles = {product.article for product in products}
         self.by_article = {product.article: product for product in products}
@@ -1663,12 +1664,18 @@ class HoroshopClient:
             offset += DEFAULT_EXPORT_LIMIT
 
     def import_sets(self, items: list[dict[str, Any]]) -> dict[str, Any]:
-        if not items:
-            return {"status": "OK", "response": {"log": []}}
-        return self._post(
-            "/api/productSet/import/",
-            {"token": self.token(), "items": items},
-        )
+        allowed, skipped = [], []
+        for item in items:
+            if any(normalize(article).upper().endswith("-BOX-DMG") for article in (item.get("products") or [])):
+                skipped.append({"article": item["article"], "info": [{"code": 1, "message": "Для набору виберіть оригінальний артикул."}]})
+            else:
+                allowed.append(item)
+        result = (self._post("/api/productSet/import/", {"token": self.token(), "items": allowed})
+                  if allowed else {"status": "OK", "response": {"log": []}})
+        if skipped:
+            response = result.get("response") or {}
+            result["response"] = {**response, "log": [*(response.get("log") or []), *skipped]}
+        return result
 
     def remove_sets(self, articles: list[str]) -> dict[str, Any]:
         if not articles:

@@ -5,12 +5,14 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 from openpyxl import Workbook, load_workbook
 
 from horoshop_sets import (
     ArticleMappings,
     CatalogIndex,
+    HoroshopClient,
     PlanItem,
     SetRow,
     Settings,
@@ -32,6 +34,18 @@ from horoshop_sets import (
 
 
 class HoroshopSetsTests(unittest.TestCase):
+    def test_box_copy_cannot_make_a_display_article_ambiguous_or_enter_a_set(self):
+        catalog = CatalogIndex.from_raw([
+            {"article": "original-box-dmg", "article_for_display": "SKU", "price": 50},
+            {"article": "original", "article_for_display": "SKU", "price": 100},
+        ])
+        self.assertEqual(catalog.resolve_product("SKU")[0].article, "original")
+        self.assertIsNone(catalog.resolve_product("original-box-dmg")[0])
+        client = object.__new__(HoroshopClient)
+        client.token = Mock(side_effect=AssertionError("A copy must not reach Horoshop"))
+        result = client.import_sets([{"article": "set", "products": ["original", "original-BOX-DMG"]}])
+        self.assertFalse(import_results(result)["set"][0])
+
     def excel_bytes(self, rows: list[tuple[object, object, object]]) -> bytes:
         workbook = Workbook()
         worksheet = workbook.active
